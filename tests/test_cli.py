@@ -138,6 +138,9 @@ NOW = datetime(2026, 10, 21, 19, 0, tzinfo=timezone.utc)
 @pytest.fixture
 def fixed_now(monkeypatch) -> None:
     monkeypatch.setattr("series_watcher.service.utcnow", lambda: NOW)
+    # `next_episode` берёт «сейчас» из базы: без второго патча список зависит
+    # от настенных часов и однажды перестаёт находить будущие серии.
+    monkeypatch.setattr("series_watcher.db.utcnow", lambda: NOW)
 
 
 def test_check_lists_due_episodes_in_user_timezone(cli, fixed_now):

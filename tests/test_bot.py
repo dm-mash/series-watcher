@@ -55,6 +55,8 @@ class FakeTelegramApi(TelegramApi):
 def frozen_now(monkeypatch) -> None:
     """Ответы бота не должны зависеть от того, какой сегодня день."""
     monkeypatch.setattr("series_watcher.service.utcnow", lambda: NOW)
+    # Список сериалов спрашивает «следующий эпизод» у базы, а не у сервиса.
+    monkeypatch.setattr("series_watcher.db.utcnow", lambda: NOW)
 
 
 @pytest.fixture
