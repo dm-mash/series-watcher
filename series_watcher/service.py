@@ -21,6 +21,7 @@ from .db import (
     Database,
     Episode,
     Show,
+    TorrentRow,
     TrackedShow,
     normalize_name,
     tracked_shows,
@@ -125,6 +126,23 @@ class TorrentSearch:
     show: Show | None = None
     hits: tuple[TorrentHit, ...] = ()
     stored: int = 0
+    detail: str = ""
+
+    @property
+    def found(self) -> bool:
+        return bool(self.hits)
+
+
+@dataclass(frozen=True)
+class TorrentQuery:
+    """Итог поиска по произвольному запросу: фильм, игра, что угодно.
+
+    У такой находки нет серии, поэтому в таблицу `torrents` она не попадает:
+    там ключ — эпизод. Магнеты дозапрашиваются сразу для показа.
+    """
+
+    query: str
+    hits: tuple[TorrentHit, ...] = ()
     detail: str = ""
 
     @property
@@ -501,6 +519,46 @@ class SeriesWatcher:
             episode=episode, show=show, hits=alive, stored=stored, detail="" if result.sent else result.detail
         )
 
+    def search_any_torrents(self, query: str, *, limit: int | None = None) -> TorrentQuery:
+        """Найти раздачи по произвольному запросу, без привязки к сериалу.
+
+        Так ищут фильм, игру или что-то ещё, чего нет в списке отслеживаемого.
+        Найденное не сохраняем: у находки нет серии, а значит и ключа, по
+        которому её можно было бы показать повторно.
+        """
+        text = _clean_torrent_query(query)
+        if not text or _is_generic_torrent_query(text):
+            return TorrentQuery(query=query, detail="нужен запрос")
+
+        finder = self.finder
+        if finder is None:
+            return TorrentQuery(query=text, detail="поиск раздач не настроен")
+        if not finder.available():
+            return TorrentQuery(
+                query=text, detail="поиск раздач не установлен: pip install torrent-search-mcp"
+            )
+
+        count = self.config.torrent_show_limit if limit is None else max(1, limit)
+        try:
+            hits = list(finder.search_query(text, limit=count))
+        except (FinderUnavailable, FinderError) as exc:
+            return TorrentQuery(query=text, detail=str(exc))
+
+        alive = [hit for hit in hits if hit.alive]
+        if not alive:
+            return TorrentQuery(query=text, detail="пока ничего живого")
+        alive = self._with_magnets(alive[:count])
+        return TorrentQuery(query=text, hits=tuple(alive))
+
+    def query_torrent_message(self, result: TorrentQuery) -> str:
+        """Человеческий текст находок по произвольному запросу."""
+        lines = self._torrent_block(
+            f"Раздачи по запросу «{result.query}»", _torrent_rows(result.hits)
+        )
+        lines.append("Скачивание — на ваше усмотрение и под вашу ответственность.")
+        # Атрибуции TVmaze нет: здесь только трекеры и запрос человека.
+        return plain(lines)
+
     def hunt_torrents(
         self, *, now: datetime | None = None, dry_run: bool = False
     ) -> list[TorrentSearch]:
@@ -586,12 +644,16 @@ class SeriesWatcher:
         return enriched
 
     def _torrent_lines(self, show: Show, episode: Episode, rows) -> list[str]:
+        """Раздачи серии списком: название с фактами, под ним — куда нажать."""
+        return self._torrent_block(f"Раздачи нашлись: {show.name} — {episode.code}", rows)
+
+    def _torrent_block(self, title: str, rows) -> list[str]:
         """Раздачи списком: название с фактами, под ним — куда нажать.
 
         Ссылка на трекер и магнет идут двумя отдельными строками: в Telegram
         длинная ссылка не должна мешать читать название.
         """
-        lines = [f"<b>Раздачи нашлись: {esc(show.name)} — {esc(episode.code)}</b>", ""]
+        lines = [f"<b>{esc(title)}</b>", ""]
         for row in rows:
             facts = []
             if row.size:
@@ -848,24 +910,32 @@ class SeriesWatcher:
     _EPISODE_CODE_IN_TEXT = re.compile(r"s(\d{1,4})e(\d{1,3})", re.I)
 
     def _answer_where_torrent(self, intent: Intent, *, now: datetime | None = None) -> Reply:
-        """«Где скачать S02E05»: раздачи одной серии по запросу.
+        """«Где скачать S02E05»: раздачи серии или произвольный запрос.
 
         Явная просьба — она же единственная: пауза между фоновыми попытками её
         не касается. Нашли — показываем и запоминаем, чтобы фон больше не
-        навязывался за эту серию.
+        навязывался за эту серию. Названное не из списка (фильм, игра, чужой
+        сериал) ищем по названию: трекеры знают не только то, что мы отслеживаем.
         """
         finder = self.finder
         if finder is None or not finder.available():
             return Reply(text=plain(["Поиск раздач не установлен: pip install torrent-search-mcp"]))
-        tracked = self.db.list_shows()
-        if not tracked:
-            return Reply(text=plain(["Список отслеживаемых пуст — некого искать."]))
 
         text = intent.show or ""
         match = self._EPISODE_CODE_IN_TEXT.search(text)
-        name = re.sub(r"^для\s+", "", self._EPISODE_CODE_IN_TEXT.sub(" ", text).strip(" ,;-–"), flags=re.I)
+        raw_name = re.sub(
+            r"^для\s+", "", self._EPISODE_CODE_IN_TEXT.sub(" ", text).strip(" ,;-–"), flags=re.I
+        )
+        name = _clean_torrent_query(raw_name)
         found = self.db.find_shows(name) if name else []
         if not found:
+            if name and not _is_generic_torrent_query(name):
+                return self._answer_free_torrent(name, limit=intent.limit)
+            tracked = self.db.list_shows()
+            if not tracked:
+                return Reply(
+                    text=plain(["Назовите сериал и серию — или фильм, который искать."])
+                )
             first = tracked[0].name
             return Reply(
                 text=plain([f"Назовите сериал и серию, например «где скачать {first} S01E02»."])
@@ -916,6 +986,15 @@ class SeriesWatcher:
             text=plain(self._torrent_lines(show, episode, self.db.torrents_for(episode.id))),
             html=True,
         )
+
+    def _answer_free_torrent(self, query: str, *, limit: int | None = None) -> Reply:
+        """Раздачи по названию: фильм, игра, сериал не из списка."""
+        result = self.search_any_torrents(query, limit=limit)
+        if not result.hits:
+            if result.detail and result.detail != "пока ничего живого":
+                return Reply(text=plain([f"Поиск не удался: {result.detail}"]))
+            return Reply(text=plain([f"Живых раздач по запросу «{query}» пока нет."]))
+        return Reply(text=self.query_torrent_message(result), html=True)
 
     def _answer_recommend(self, intent: Intent, *, now: datetime | None = None) -> Reply:
         if not self.db.list_shows():
@@ -1120,6 +1199,57 @@ class SeriesWatcher:
     def _fetch(self, show: Show, *, fresh: bool = False):
         """Карточка сериала из источника по его ключу."""
         return self.source.get_show(show.key.external_id, fresh=fresh)
+
+
+#: Слова о виде раздачи, а не о названии: «фильм», «торрент», «раздача».
+_TORRENT_KIND = re.compile(
+    r"^(?:для\s+)?(?:сериал\w*|фильм\w*|шоу|торрент\w*|раздач\w*)\s+", re.I
+)
+_TORRENT_GENERIC = {
+    "сериал",
+    "сериалы",
+    "фильм",
+    "фильмы",
+    "шоу",
+    "торрент",
+    "торренты",
+    "раздача",
+    "раздачи",
+    "раздачу",
+}
+
+
+def _clean_torrent_query(text: str) -> str:
+    """Убрать из запроса слова о виде раздачи, оставив название."""
+    value = " ".join((text or "").split()).strip(" ,.;:!?«»\"'")
+    while value:
+        cleaned = _TORRENT_KIND.sub("", value).strip(" ,.;:!?«»\"'")
+        if cleaned == value:
+            break
+        value = cleaned
+    return value
+
+
+def _is_generic_torrent_query(value: str) -> bool:
+    """«Найди фильм» — это ещё не запрос: названия в нём нет."""
+    return normalize_name(value) in _TORRENT_GENERIC
+
+
+def _torrent_rows(hits: Sequence[TorrentHit]) -> list[TorrentRow]:
+    """Находки поиска в том же виде, в каком их показывает база."""
+    return [
+        TorrentRow(
+            source=hit.source,
+            external_id=hit.torrent_id,
+            filename=hit.filename,
+            size=hit.size,
+            seeders=hit.seeders,
+            leechers=hit.leechers,
+            url=hit.page_url,
+            magnet=hit.magnet,
+        )
+        for hit in hits
+    ]
 
 
 def plain(lines: Sequence[str]) -> str:

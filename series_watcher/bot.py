@@ -10,7 +10,7 @@ from .config import Config
 from .db import CHAT_ID_SETTING
 from .llm import LLMClient
 from .notify import NotifyError, TelegramApi
-from .nlu import ADD_SHOW, Intent, parse
+from .nlu import ADD_SHOW, DOWNLOAD, Intent, parse
 from .service import Reply, SeriesWatcher
 
 
@@ -59,10 +59,11 @@ class Bot:
     def answer(self, text: str) -> Reply:
         """Ответ на реплику. Пустой список — повод предложить, а не молчать.
 
-        Исключение — само добавление: если человек назвал сериал, его и добавляем.
+        Исключения — добавление и поиск раздач: если человек назвал сериал,
+        его добавляем, а раздачу фильма ищем и без единого отслеживаемого.
         """
         intent = self.understand(text)
-        if not self._watcher.db.list_shows() and intent.name != ADD_SHOW:
+        if not self._watcher.db.list_shows() and intent.name not in (ADD_SHOW, DOWNLOAD):
             return self._watcher.cold_start_reply()
         return self._watcher.handle(intent)
 

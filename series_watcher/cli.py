@@ -71,7 +71,10 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument("--provider", default="ссылка", help="название сервиса (по умолчанию «ссылка»)")
     where.add_argument("--kind", help="тип: подписка, бесплатно, в аренду")
 
-    torrents = sub.add_parser("torrents", help="найти раздачи для уже вышедших серий")
+    torrents = sub.add_parser("torrents", help="найти раздачи для вышедших серий или по запросу")
+    torrents.add_argument(
+        "query", nargs="?", help="что искать: фильм, игра или другой файл; без него — серии из списка"
+    )
     torrents.add_argument(
         "--force", action="store_true", help="искать, даже если недавно уже искали"
     )
@@ -358,14 +361,22 @@ def _cmd_torrents(
 ) -> int:
     """Поиск раздач по требованию, а не по расписанию.
 
-    Поиск сам по себе бесплатный, но каждый запрос — это скрейпинг трекеров,
-    поэтому без `--force` уважается пауза между попытками.
+    Без запроса ищутся серии из списка — с уважением к паузе между попытками:
+    каждый запрос — это скрейпинг трекеров. С запросом ищется что угодно
+    (фильм, игра), и это разовый поиск, а не фон.
     """
     if watcher.finder is None or not watcher.finder.available():
         print(
             "Поиск раздач не установлен: pip install torrent-search-mcp", file=err
         )
         return EXIT_ERROR
+    if args.query:
+        result = watcher.search_any_torrents(args.query)
+        if not result.hits:
+            print(result.detail or f"Живых раздач по запросу «{result.query}» нет.", file=out)
+            return EXIT_OK if result.detail in ("", "пока ничего живого") else EXIT_ERROR
+        print(as_text(watcher.query_torrent_message(result)), file=out)
+        return EXIT_OK
     if args.force:
         watcher.db._conn.execute("DELETE FROM torrent_searches")  # noqa: SLF001
     results = watcher.hunt_torrents(dry_run=args.dry_run)

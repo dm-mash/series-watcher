@@ -47,7 +47,7 @@ class TorrentHit:
 
 
 class EpisodeFinder(Protocol):
-    """Кто умеет искать раздачу эпизода."""
+    """Кто умеет искать раздачу эпизода или произвольный файл."""
 
     name: str
     description: str
@@ -60,6 +60,13 @@ class EpisodeFinder(Protocol):
 
         Порядок — по убыванию сидов; плохие (без сидов, не про тот сериал)
         возвращать не нужно.
+        """
+
+    def search_query(self, query: str, *, limit: int = 5) -> Sequence[TorrentHit]:
+        """Раздачи по произвольному запросу: фильм, игра, что угодно.
+
+        Здесь нет ни серии, ни сериала — только то, что человек написал.
+        Порядок тот же: сначала живые и с большим числом сидов.
         """
 
     def magnet(self, torrent_id: str) -> str | None:

@@ -38,10 +38,7 @@ class TorrentSearchFinder:
         if api is None:
             raise FinderUnavailable("поиск раздач не установлен: pip install torrent-search-mcp")
         query = f"{show} s{season:02d}e{number:02d}".lower()
-        try:
-            found = asyncio.run(api.search_torrents(query, max_items=self._limit))
-        except Exception as exc:  # noqa: BLE001 - трекер мог упасть как угодно
-            raise FinderError(f"поиск не удался: {exc}") from exc
+        found = self._ask(api, query)
 
         hits: list[TorrentHit] = []
         seen: set[str] = set()
@@ -57,6 +54,40 @@ class TorrentSearchFinder:
         # Сиды решают всё: без них раздача мёртвая, с ними — живая.
         hits.sort(key=lambda hit: -hit.seeders)
         return hits[:limit]
+
+    def search_query(self, query: str, *, limit: int = 5) -> Sequence[TorrentHit]:
+        """Раздачи по произвольному запросу: серию здесь не ищем и не проверяем.
+
+        Отсев «не та серия» и «игра/репак» относится к эпизодам. Для фильма,
+        игры или другого файла он был бы враньём: человек сам назвал, что ищет.
+        """
+        api = _import_api()
+        if api is None:
+            raise FinderUnavailable("поиск раздач не установлен: pip install torrent-search-mcp")
+        text = " ".join((query or "").split()).lower()
+        if not text:
+            return ()
+        found = self._ask(api, text)
+
+        hits: list[TorrentHit] = []
+        seen: set[str] = set()
+        for item in found:
+            hit = _to_hit(item, noise=False)
+            if hit is None:
+                continue
+            key = hit.filename.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(hit)
+        hits.sort(key=lambda hit: -hit.seeders)
+        return hits[:limit]
+
+    def _ask(self, api: Any, query: str) -> Any:
+        try:
+            return asyncio.run(api.search_torrents(query, max_items=self._limit))
+        except Exception as exc:  # noqa: BLE001 - трекер мог упасть как угодно
+            raise FinderError(f"поиск не удался: {exc}") from exc
 
     def magnet(self, torrent_id: str) -> str | None:
         api = _import_api()
@@ -78,9 +109,9 @@ def _import_api() -> Any | None:
     return torrent_search_api
 
 
-def _to_hit(item: Any) -> TorrentHit | None:
+def _to_hit(item: Any, *, noise: bool = True) -> TorrentHit | None:
     name = (getattr(item, "filename", "") or "").strip()
-    if not name or _NOISE.search(name):
+    if not name or (noise and _NOISE.search(name)):
         return None
     return TorrentHit(
         torrent_id=str(getattr(item, "id", "") or ""),
