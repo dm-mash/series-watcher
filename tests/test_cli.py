@@ -327,3 +327,17 @@ def test_where_without_url_is_an_error(cli):
     code, _, err = cli("where", "--add", "44933")
     assert code == EXIT_ERROR
     assert "--url" in err
+
+
+def test_torrents_query_searches_any_title(cli, monkeypatch):
+    """`torrents Дюна` — разовый поиск фильма, а не серии из списка."""
+    from test_torrents import FakeFinder, hit
+
+    finder = FakeFinder(script={"дюна": [hit("Dune.2021.1080p", seeders=5)]})
+    monkeypatch.setattr("series_watcher.cli.TorrentSearchFinder", lambda **_: finder)
+
+    code, out, _ = cli("torrents", "Дюна")
+
+    assert code == EXIT_OK
+    assert "Dune.2021.1080p" in out
+    assert finder.queries == ["Дюна"]

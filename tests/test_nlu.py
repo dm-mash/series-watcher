@@ -248,6 +248,23 @@ def test_download_phrase_keeps_the_show_and_the_code(phrase, expected):
     assert rules(phrase).show == expected
 
 
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("найди раздачу фильма Дюна", "Дюна"),
+        ("скачай фильм Дюна", "Дюна"),
+        ("поищи торрент Дюна", "Дюна"),
+        ("торрент Дюна", "Дюна"),
+    ],
+)
+def test_free_torrent_phrase_keeps_only_the_title(phrase, expected):
+    """Слова «фильм», «торрент», «раздача» — о виде находки, а не о названии."""
+    intent = rules(phrase)
+
+    assert intent.name == DOWNLOAD
+    assert intent.show == expected
+
+
 def test_confident_model_cannot_lose_the_named_strategy(sleeps):
     """«посоветуй моделью» — слово в тексте, а не мнение модели о нём."""
     fake = FakeLLM(intent_json(intent=RECOMMEND, confidence=0.99))

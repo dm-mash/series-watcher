@@ -31,6 +31,7 @@ class FakeFinder:
     is_available: bool = True
     script: dict[str, Sequence[TorrentHit]] = field(default_factory=dict)
     searched: list[str] = field(default_factory=list)
+    queries: list[str] = field(default_factory=list)
     magnets: dict[str, str] = field(default_factory=dict)
     error: Exception | None = None
 
@@ -42,6 +43,12 @@ class FakeFinder:
             raise self.error
         self.searched.append(f"{show} s{season:02d}e{number:02d}")
         return list(self.script.get(f"{show.lower()} s{season:02d}e{number:02d}", ()))[:limit]
+
+    def search_query(self, query: str, *, limit: int = 5) -> Sequence[TorrentHit]:
+        if self.error is not None:
+            raise self.error
+        self.queries.append(query)
+        return list(self.script.get(query.lower(), ()))[:limit]
 
     def magnet(self, torrent_id: str) -> str | None:
         # Явное None в magnets значит «трекер не отдал».
@@ -507,3 +514,111 @@ def test_magnet_is_text_not_a_link(parts):
     assert 'href="magnet:' not in message
     # А ссылка на трекер при этом осталась настоящей ссылкой.
     assert '<a href="https://example.tv/' in message
+
+
+def test_free_query_finds_a_movie(parts):
+    """Фильм ищется по названию, даже если он не в списке отслеживаемого."""
+    from series_watcher.nlu import rules
+
+    db, _ = parts
+    finder = FakeFinder(script={"дюна": [hit("Dune.2021.1080p.WEB-DL", seeders=120)]})
+    w = watcher(db, finder)
+
+    reply = w.handle(rules("найди раздачу фильма Дюна"))
+
+    assert "Dune.2021.1080p.WEB-DL" in reply.text
+    assert "сидов 120" in reply.text
+    assert finder.queries == ["Дюна"]
+    # У находки нет серии: в таблицу `torrents` она не попадает.
+    assert db._conn.execute("SELECT COUNT(*) FROM torrents").fetchone()[0] == 0
+
+
+def test_free_query_works_with_empty_tracked_list(tmp_path):
+    """Список пуст — повод предложить сериал, но не повод не искать фильм."""
+    from series_watcher.nlu import rules
+
+    db = Database(tmp_path / "empty.db")
+    finder = FakeFinder(script={"дюна": [hit("Dune.2021.2160p", seeders=7)]})
+    w = watcher(db, finder)
+
+    reply = w.handle(rules("скачай фильм Дюна"))
+
+    assert "Dune.2021.2160p" in reply.text
+    assert finder.queries == ["Дюна"]
+
+
+def test_free_query_skips_dead_torrents(parts):
+    """Мёртвая раздача в выдаче — не находка."""
+    db, _ = parts
+    finder = FakeFinder(
+        script={
+            "дюна": [
+                hit("Dune.2021.1080p", seeders=0),
+                hit("Dune.2021.2160p", seeders=3),
+            ]
+        }
+    )
+    w = watcher(db, finder)
+
+    result = w.search_any_torrents("Дюна")
+
+    assert [row.filename for row in result.hits] == ["Dune.2021.2160p"]
+
+
+def test_free_query_fetches_magnets(parts):
+    """Магнеты нужны сразу: повторного показа из базы у такого поиска нет."""
+    db, _ = parts
+    finder = FakeFinder(script={"дюна": [hit("Dune.2021.1080p", seeders=9)]})
+    finder.magnets = {"dune.2021.1080p": "magnet:?xt=urn:btih:DUNE"}
+    w = watcher(db, finder)
+
+    result = w.search_any_torrents("Дюна")
+
+    assert result.hits[0].magnet == "magnet:?xt=urn:btih:DUNE"
+    assert "magnet:?xt=urn:btih:DUNE" in w.query_torrent_message(result)
+
+
+def test_free_query_needs_a_title(parts):
+    """«Найди фильм» — ещё не запрос: названия в нём нет."""
+    db, _ = parts
+    w = watcher(db, FakeFinder())
+
+    result = w.search_any_torrents("фильм")
+
+    assert not result.found
+    assert result.detail == "нужен запрос"
+
+
+def test_free_query_says_when_finder_is_missing(parts):
+    db, _ = parts
+    w = watcher(db, None)
+
+    result = w.search_any_torrents("Дюна")
+
+    assert not result.found
+    assert result.detail == "поиск раздач не настроен"
+
+
+def test_free_query_reports_finder_error(parts):
+    db, _ = parts
+    w = watcher(db, FakeFinder(error=FinderError("трекер недоступен")))
+
+    result = w.search_any_torrents("Дюна")
+
+    assert not result.found
+    assert "трекер недоступен" in result.detail
+
+
+def test_query_to_hit_keeps_game_release():
+    """Для произвольного запроса «игра/репак» — не мусор: человек искал игру."""
+    class Item:
+        filename = "Some-game-cpy-repack"
+        seeders = 5
+        leechers = 1
+        size = "10 GiB"
+        source = "apibay"
+        id = "x"
+        page_url = None
+
+    assert _to_hit(Item()) is None
+    assert _to_hit(Item(), noise=False) is not None

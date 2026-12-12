@@ -703,3 +703,21 @@ def test_digest_reply_carries_markup(parts, fake_tvmaze):
 
     assert api.sent[0]["html"] is True
     assert "<b>" in api.sent[0]["text"]
+
+
+def test_empty_list_still_searches_a_movie(tmp_path):
+    """Пустой список не мешает разовому поиску: фильм — не сериал из трекера."""
+    from test_torrents import FakeFinder, hit
+
+    db = Database(tmp_path / "movie.db")
+    finder = FakeFinder(script={"дюна": [hit("Dune.2021.1080p", seeders=15)]})
+    watcher = SeriesWatcher(
+        config=Config(tz_name="Europe/Moscow"), db=db, source=None, finder=finder
+    )
+    bot, api = make_bot(watcher, [text_update("найди раздачу фильма Дюна", chat_id=5)])
+
+    bot.poll_once()
+
+    assert "Dune.2021.1080p" in api.sent[0]["text"]
+    assert finder.queries == ["Дюна"]
+    db.close()
