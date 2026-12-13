@@ -961,15 +961,38 @@ class SeriesWatcher:
             if episode is None:
                 return Reply(text=plain([f"В расписании «{show.name}» нет серии S{season:02d}E{number:02d}."]))
 
+        return self._torrent_reply(show, episode, force=intent.force, now=now)
+
+    def _torrent_reply(
+        self, show: Show, episode: Episode, *, force: bool = False, now: datetime | None = None
+    ) -> Reply:
+        """Показать сохранённое или сходить в трекеры. `force` — только сходить.
+
+        «Переискать» выбрасывает прежние находки до поиска: иначе старая ошибка
+        («Strike» нашёл «Strike Back») осталась бы в ответе рядом с новыми.
+        """
+        finder = self.finder
+        if force:
+            # Сначала убеждаемся, что искать есть чем: иначе «переискать» стёрло
+            # бы рабочие находки и вернуло «поиск не установлен».
+            if finder is None or not finder.available():
+                return Reply(
+                    text=plain(["Поиск раздач не установлен: pip install torrent-search-mcp"])
+                )
+            self.db.forget_torrents(episode.id)
         stored = self.db.torrents_for(episode.id, limit=self.config.torrent_show_limit)
         if stored:
             stored = self._fill_missing_magnets(stored, episode_id=episode.id)
-            return Reply(text=plain(self._torrent_lines(show, episode, stored)), html=True)
+            return self._torrent_answer(show, episode, stored)
 
+        if finder is None or not finder.available():
+            return Reply(text=plain(["Поиск раздач не установлен: pip install torrent-search-mcp"]))
         try:
             hits = [
                 hit
-                for hit in finder.search(show.name, episode.season, episode.number, limit=self.config.torrent_show_limit)
+                for hit in finder.search(
+                    show.name, episode.season, episode.number, limit=self.config.torrent_show_limit
+                )
                 if hit.alive
             ]
         except (FinderUnavailable, FinderError) as exc:
@@ -978,14 +1001,39 @@ class SeriesWatcher:
         self.db.mark_torrent_search(episode.id, hits=len(hits), at=checked)
         if not hits:
             return Reply(
-                text=plain([f"Живых раздач для «{show.name}» {episode.code} пока нет."])
+                text=plain([f"Живых раздач для «{show.name}» {episode.code} пока нет."]),
+                buttons=self._rescan_buttons(episode),
             )
         hits = self._with_magnets(hits[: self.config.torrent_show_limit])
         self.db.save_torrents(episode.id, hits)
-        return Reply(
-            text=plain(self._torrent_lines(show, episode, self.db.torrents_for(episode.id))),
-            html=True,
+        return self._torrent_answer(
+            show,
+            episode,
+            self.db.torrents_for(episode.id, limit=self.config.torrent_show_limit),
         )
+
+    def _torrent_answer(self, show: Show, episode: Episode, rows) -> Reply:
+        """Раздачи серии с кнопкой «переискать»: из базы ответ всегда можно обновить."""
+        return Reply(
+            text=plain(self._torrent_lines(show, episode, rows)),
+            html=True,
+            buttons=self._rescan_buttons(episode),
+        )
+
+    @staticmethod
+    def _rescan_buttons(episode: Episode) -> tuple[tuple[tuple[str, str], ...], ...]:
+        return (((f"Переискать: {episode.code}", f"rescan {episode.id}"),),)
+
+    def rescan_by_callback(self, payload: str) -> Reply:
+        """Кнопка «Переискать»: выбросить сохранённое и спросить трекеры заново."""
+        parts = payload.split()
+        if len(parts) != 2 or parts[0] != "rescan" or not parts[1].isdigit():
+            return Reply(text=plain(["Кнопка устарела, напишите запрос текстом."]))
+        episode = self.db.get_episode(int(parts[1]))
+        show = self.db.get_show(episode.show_id) if episode is not None else None
+        if episode is None or show is None:
+            return Reply(text=plain(["Этой серии уже нет в расписании."]))
+        return self._torrent_reply(show, episode, force=True)
 
     def _answer_free_torrent(self, query: str, *, limit: int | None = None) -> Reply:
         """Раздачи по названию: фильм, игра, сериал не из списка."""
@@ -1201,9 +1249,11 @@ class SeriesWatcher:
         return self.source.get_show(show.key.external_id, fresh=fresh)
 
 
-#: Слова о виде раздачи, а не о названии: «фильм», «торрент», «раздача».
+#: Слова о виде раздачи и о повторном поиске, а не о названии.
 _TORRENT_KIND = re.compile(
-    r"^(?:для\s+)?(?:сериал\w*|фильм\w*|шоу|торрент\w*|раздач\w*)\s+", re.I
+    r"^(?:для\s+)?(?:сериал\w*|фильм\w*|шоу|торрент\w*|раздач\w*|"
+    r"переискать|переищи|перепроверь|обнови|заново|ещё\s+раз)\s+",
+    re.I,
 )
 _TORRENT_GENERIC = {
     "сериал",

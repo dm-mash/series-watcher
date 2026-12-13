@@ -532,6 +532,17 @@ class Database:
         ).fetchall()
         return [_row_to_episode(row) for row in rows]
 
+    def get_episode(self, episode_id: int) -> Episode | None:
+        row = self._conn.execute(
+            """
+            SELECT id, show_id, external_id, season, number, name, aired_at,
+                   runtime, summary, summary_ru, watched_at
+            FROM episodes WHERE id = ?
+            """,
+            (episode_id,),
+        ).fetchone()
+        return _row_to_episode(row) if row else None
+
     def next_episode(self, show_id: int, *, after: datetime | None = None) -> Episode | None:
         after_iso = to_iso_utc(after if after is not None else utcnow())
         row = self._conn.execute(
@@ -714,6 +725,21 @@ class Database:
                 """,
                 (magnet, episode_id, row.source, row.external_id),
             )
+
+    def forget_torrents(self, episode_id: int) -> int:
+        """Убрать сохранённые находки и отметку поиска: серию ищут заново.
+
+        Отметку об уже отправленном сообщении (`notifications`) не трогаем:
+        повторно о той же серии не пишем, даже если находки заменили.
+        """
+        with self._conn:
+            removed = self._conn.execute(
+                "DELETE FROM torrents WHERE episode_id = ?", (episode_id,)
+            ).rowcount
+            self._conn.execute(
+                "DELETE FROM torrent_searches WHERE episode_id = ?", (episode_id,)
+            )
+        return max(removed, 0)
 
     def has_torrents(self, episode_id: int) -> bool:
         row = self._conn.execute(

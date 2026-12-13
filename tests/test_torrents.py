@@ -278,6 +278,75 @@ def test_finder_filters_and_ranks():
     assert no_code is None or not _fits(no_code, 2, 5)
 
 
+def test_finder_rejects_a_neighbouring_show():
+    """«Strike» не должен находить «Strike Back»: код серии тот же, сериал — нет."""
+
+    class Item:
+        def __init__(self, filename):
+            self.filename = filename
+            self.seeders = 5
+            self.leechers = 1
+            self.size = "1 GiB"
+            self.source = "apibay"
+            self.id = filename
+            self.page_url = None
+
+    wrong = _to_hit(Item("Strike.Back.S02E05.1080p.WEB-DL"))
+    right = _to_hit(Item("Strike.S02E05.1080p.WEB-DL"))
+
+    assert wrong is not None and not _fits(wrong, 2, 5, show="Strike")
+    assert right is not None and _fits(right, 2, 5, show="Strike")
+    # Для «Strike Back» его собственные раздачи по-прежнему подходят.
+    assert wrong is not None and _fits(wrong, 2, 5, show="Strike Back")
+
+
+def test_finder_show_match_tolerates_dots_articles_and_versions():
+    """Трекерный формат: точки вместо пробелов, статьи, «US», год выпуска."""
+    from series_watcher.finders import TorrentHit
+
+    def hit(name: str) -> TorrentHit:
+        return TorrentHit(torrent_id="x", filename=name, source="s", seeders=5)
+
+    assert _fits(hit("Beyond.The.Gates.S02E05.1080p"), 2, 5, show="Beyond the Gates")
+    assert _fits(hit("The.Office.US.S02E05.1080p"), 2, 5, show="The Office")
+    assert _fits(hit("Chicago.P.D.S02E05.1080p"), 2, 5, show="Chicago P.D.")
+    assert _fits(hit("Doctor.Who.2005.S02E05.1080p"), 2, 5, show="Doctor Who")
+    assert _fits(hit("Bobs.Burgers.S02E05.1080p"), 2, 5, show="Bob's Burgers")
+    assert _fits(hit("Law.and.Order.SVU.S02E05.1080p"), 2, 5, show="Law & Order: SVU")
+    assert not _fits(hit("Slow Horses S02E05-08 1080p"), 2, 5, show="Slow Horses")
+
+
+def test_search_drops_a_show_with_the_same_code(monkeypatch):
+    """Фильтр работает в самом поиске, а не только в проверке ответа."""
+
+    class Item:
+        def __init__(self, filename):
+            self.filename = filename
+            self.seeders = 5
+            self.leechers = 1
+            self.size = "1 GiB"
+            self.source = "apibay"
+            self.id = filename
+            self.page_url = None
+
+    monkeypatch.setattr(
+        "series_watcher.finders.torrent_search._import_api", lambda: object()
+    )
+    finder = TorrentSearchFinder()
+    monkeypatch.setattr(
+        finder,
+        "_ask",
+        lambda api, query: [
+            Item("Strike.Back.S02E05.1080p.WEB-DL"),
+            Item("Strike.S02E05.1080p.WEB-DL"),
+        ],
+    )
+
+    hits = finder.search("Strike", 2, 5)
+
+    assert [row.filename for row in hits] == ["Strike.S02E05.1080p.WEB-DL"]
+
+
 def test_finder_query_is_lowercase_with_code():
     """Запрос — нижний регистр и s02e05: так понимают трекеры."""
 
@@ -306,6 +375,8 @@ def test_where_torrent_intent_shows_stored_hits(parts):
 
     assert "Severance S04E01 1080p" in reply.text
     assert finder.searched == ["Severance s04e01"]  # повторно не ходили в сеть
+    # Из базы ответ всё равно можно обновить одной кнопкой.
+    assert reply.buttons == ((("Переискать: S04E01", f"rescan {episode.id}"),),)
 
 
 def test_where_torrent_intent_searches_when_nothing_known(parts):
@@ -496,6 +567,62 @@ def test_cached_rows_get_missing_magnets_filled_in(parts):
 
     assert "magnet" in reply.text
     assert db.torrents_for(episode.id)[0].magnet == "magnet:?xt=urn:btih:CAFEBABE"
+
+
+def test_rescan_phrase_forgets_wrong_hits_and_searches_again(parts):
+    """«Переискать» выбрасывает ошибочные находки, а не показывает их снова."""
+    from series_watcher.nlu import rules
+
+    db, show = parts
+    finder = FakeFinder()
+    w = watcher(db, finder)
+    _, episode = due(db)
+    db.save_torrents(episode.id, [hit("Strike Back S02E05", seeders=50)])
+    finder.script["severance s04e01"] = [hit("Severance S04E01", seeders=7)]
+
+    reply = w.handle(rules("переискать раздачи Severance S04E01"))
+
+    assert "Severance S04E01" in reply.text
+    assert "Strike Back" not in reply.text
+    assert [row.filename for row in db.torrents_for(episode.id)] == ["Severance S04E01"]
+    assert finder.searched == ["Severance s04e01"]
+
+
+def test_rescan_callback_uses_episode_id(parts):
+    """Кнопка под ответом помнит серию: заново ищем именно её."""
+    db, show = parts
+    finder = FakeFinder(script={"severance s04e01": [hit("Severance S04E01", seeders=8)]})
+    w = watcher(db, finder)
+    _, episode = due(db)
+    db.save_torrents(episode.id, [hit("Strike Back S02E05", seeders=50)])
+
+    reply = w.rescan_by_callback(f"rescan {episode.id}")
+
+    assert "Severance S04E01" in reply.text
+    assert [row.filename for row in db.torrents_for(episode.id)] == ["Severance S04E01"]
+    assert finder.searched == ["Severance s04e01"]
+
+
+def test_rescan_callback_for_a_missing_episode_is_explained(parts):
+    db, _ = parts
+    w = watcher(db, FakeFinder())
+
+    reply = w.rescan_by_callback("rescan 999999")
+
+    assert "нет в расписании" in reply.text
+
+
+def test_rescan_without_finder_keeps_the_stored_hits(parts):
+    """Нечем искать — не повод стирать то, что уже нашли: сначала проверили."""
+    db, show = parts
+    w = watcher(db, FakeFinder(is_available=False))
+    _, episode = due(db)
+    db.save_torrents(episode.id, [hit("Severance S04E01", seeders=5)])
+
+    reply = w.rescan_by_callback(f"rescan {episode.id}")
+
+    assert "pip install torrent-search-mcp" in reply.text
+    assert [row.filename for row in db.torrents_for(episode.id)] == ["Severance S04E01"]
 
 
 def test_magnet_is_text_not_a_link(parts):

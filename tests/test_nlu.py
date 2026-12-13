@@ -106,6 +106,16 @@ def test_confident_model_cannot_lose_the_episode_code(sleeps):
     assert (intent.season, intent.number) == (2, 4)
 
 
+def test_rescan_phrase_asks_to_search_again():
+    """«Переискать» — это download, но с явным «не верь сохранённому»."""
+    intent = rules("переискать раздачи Severance S04E01")
+
+    assert intent.name == DOWNLOAD
+    assert intent.force is True
+    assert rules("найди раздачи ещё раз Severance S04E01").force is True
+    assert rules("найди раздачи для Severance S04E01").force is False
+
+
 def test_confident_model_cannot_lose_the_count(sleeps):
     """То же с числом: «посоветуй штук 5» — это limit 5, а не None."""
     fake = FakeLLM(intent_json(intent=RECOMMEND, confidence=0.9))

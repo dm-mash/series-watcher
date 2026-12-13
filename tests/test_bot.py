@@ -261,6 +261,26 @@ def test_broken_button_data_asks_for_text(parts):
     assert "напишите" in api.sent[0]["text"].lower()
 
 
+def test_rescan_button_searches_again(parts):
+    """Кнопка под раздачами доходит до сервиса и заменяет старые находки."""
+    from test_torrents import FakeFinder, hit
+
+    watcher, _, db = parts
+    show = db.list_shows()[0]
+    episode = db.list_episodes(show.id)[0]
+    code = f"S{episode.season:02d}E{episode.number:02d}"
+    key = f"{show.name.lower()} s{episode.season:02d}e{episode.number:02d}"
+    finder = FakeFinder(script={key: [hit(f"{show.name} {code}", seeders=9)]})
+    watcher.finder = finder
+    db.save_torrents(episode.id, [hit("Wrong Show S01E01", seeders=50)])
+    bot, api = make_bot(watcher, [callback_update(f"rescan {episode.id}")])
+
+    bot.poll_once()
+
+    assert f"{show.name} {code}" in api.sent[0]["text"]
+    assert [row.filename for row in db.torrents_for(episode.id)] == [f"{show.name} {code}"]
+
+
 def test_empty_list_offers_cold_start_instead_of_silence(tmp_path, fake_tvmaze, sleeps):
     db = Database(tmp_path / "test.db")
     client = TvMazeClient(

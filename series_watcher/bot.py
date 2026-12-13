@@ -110,6 +110,8 @@ class Bot:
             reply = Reply(text="Кнопка без команды, напишите текстом.")
         elif data.startswith(("add ", "reject ")):
             reply = self._watcher.add_by_callback(data)
+        elif data.startswith("rescan "):
+            reply = self._watcher.rescan_by_callback(data)
         elif data.startswith("pick "):
             reply = self._watcher.repick_by_callback(data)
         else:
